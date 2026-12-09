@@ -1,0 +1,30 @@
+# Publishes a GitHub release when a version tag is pushed:
+#   git tag v0.1.0 && git push origin v0.1.0
+# The release is created as a draft (see .goreleaser.yaml): read it, then
+# press Publish. install.sh and install.ps1 pick up the latest published one.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 ./...
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

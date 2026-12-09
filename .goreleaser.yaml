@@ -1,0 +1,87 @@
+# GoReleaser v2: builds velordp for Linux, macOS and Windows (amd64 and
+# arm64), as static binaries with shell completions, plus .deb, .rpm and .apk
+# packages and a checksums file the install scripts verify.
+#
+#   goreleaser check                       # validate this file
+#   goreleaser release --snapshot --clean  # build everything locally into dist/
+#   git tag v0.1.0 && git push --tags      # CI (.github/workflows/release.yml) publishes
+version: 2
+
+project_name: velordp
+
+before:
+  hooks:
+    - go mod tidy
+    - sh -c 'mkdir -p completions && for s in bash zsh fish powershell; do go run . completion "$s" > "completions/velordp.$s"; done'
+
+builds:
+  - id: velordp
+    main: .
+    binary: velordp
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .ShortCommit }} -X main.date={{ .Date }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: velordp
+    # install.sh and install.ps1 expect exactly these names.
+    name_template: "velordp_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - completions/*
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+nfpms:
+  - id: packages
+    package_name: velordp
+    file_name_template: "velordp_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    vendor: VeloRDP
+    homepage: https://velordp.cloud
+    maintainer: VeloRDP <support@velordp.cloud>
+    description: Manage VeloRDP Linux servers (LXC, KVM VPS, VDS) from the terminal.
+    license: MIT
+    formats: [deb, rpm, apk]
+    bindir: /usr/bin
+    contents:
+      - src: completions/velordp.bash
+        dst: /usr/share/bash-completion/completions/velordp
+      - src: completions/velordp.zsh
+        dst: /usr/share/zsh/site-functions/_velordp
+      - src: completions/velordp.fish
+        dst: /usr/share/fish/vendor_completions.d/velordp.fish
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+release:
+  github:
+    owner: sexfrance
+    name: velordp-cli
+  # Created as a draft: read the notes, then press Publish on GitHub.
+  draft: true
+  footer: |
+    Install or update: `curl -fsSL https://raw.githubusercontent.com/sexfrance/velordp-cli/main/install.sh | sh`
+    Checksums are in `checksums.txt`; the install scripts verify them.

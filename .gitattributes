@@ -1,0 +1,4 @@
+# LF everywhere: install.sh must run in `curl ... | sh`, and Go sources stay
+# byte-identical across platforms.
+* text=auto eol=lf
+*.ps1 text eol=crlf

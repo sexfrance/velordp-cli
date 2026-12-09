@@ -1,0 +1,7 @@
+/velordp
+/velordp.exe
+/dist/
+/completions/
+*.test
+*.out
+coverage.*
