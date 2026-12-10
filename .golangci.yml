@@ -1,0 +1,12 @@
+version: "2"
+# Output to the terminal and closing response bodies are best effort: a
+# failed write to stdout or a failed Close has nothing useful to report.
+linters:
+  settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (io.Closer).Close
+        - (*os.File).Close
