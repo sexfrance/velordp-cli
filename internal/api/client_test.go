@@ -264,6 +264,124 @@ func TestIdempotencyKeyIsUUIDv4(t *testing.T) {
 	}
 }
 
+func TestLongRetryAfterIsReturnedNotWaitedOut(t *testing.T) {
+	var calls int32
+	c, waits := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "3600")
+		writeErr(w, 429, "rate_limited", "Too many orders: an account may place 60 an hour.")
+	})
+	_, err := c.CreateOrder(context.Background(), OrderRequest{PlanID: "lxc-micro"}, "key-1")
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != time.Hour {
+		t.Fatalf("want the 429 with RetryAfter 1h, got %v", err)
+	}
+	if calls != 1 || len(*waits) != 0 {
+		t.Errorf("never repeated before Retry-After: calls=%d waits=%v", calls, *waits)
+	}
+}
+
+func TestRetryAfterAsHTTPDate(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	if d := retryAfter(now.Add(90*time.Second).Format(http.TimeFormat), now); d != 90*time.Second {
+		t.Errorf("date: %v", d)
+	}
+	if d := retryAfter("17", now); d != 17*time.Second {
+		t.Errorf("seconds: %v", d)
+	}
+	if d := retryAfter("soon", now); d != 0 {
+		t.Errorf("unreadable: %v", d)
+	}
+}
+
+func TestRateLimitHeadersAreRead(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("RateLimit-Limit", "100")
+		w.Header().Set("RateLimit-Remaining", "0")
+		w.Header().Set("RateLimit-Reset", "42")
+		_, _ = io.WriteString(w, `{"balance":{"cents":1,"amount":0.01,"currency":"EUR","locked":false}}`)
+	})
+	b, err := c.Balance(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := b.RateLimit
+	if rl == nil || rl.Limit != 100 || rl.Remaining != 0 || rl.Reset != 42*time.Second || b.StatusCode != 200 {
+		t.Errorf("got %+v (status %d)", rl, b.StatusCode)
+	}
+}
+
+func TestReinstallStartsATaskToFollow(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /servers/s1/reinstall":
+			b, _ := io.ReadAll(r.Body)
+			if string(b) != `{"os":"debian-13"}` {
+				t.Errorf("body = %s", b)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"ok":true,"task":{"id":"t1","serverId":"s1","kind":"reinstall","status":"pending","error":null,"createdAt":"2026-12-10T09:30:00.000Z","finishedAt":null}}`)
+		case "GET /servers/s1/tasks/t1":
+			_, _ = io.WriteString(w, `{"task":{"id":"t1","serverId":"s1","kind":"reinstall","status":"failed","error":"The node refused the rebuild.","createdAt":"2026-12-10T09:30:00.000Z","finishedAt":"2026-12-10T09:31:00.000Z"}}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	})
+	res, err := c.Reinstall(context.Background(), "s1", ReinstallRequest{OS: "debian-13"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusAccepted || res.Finished() || res.Task == nil || res.Task.ID != "t1" || res.Task.Done() {
+		t.Fatalf("got %+v", res)
+	}
+	env, err := c.GetTask(context.Background(), "s1", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !env.Task.Done() || env.Task.Status != TaskFailed || env.Task.Error == nil || *env.Task.Error != "The node refused the rebuild." {
+		t.Errorf("got %+v", env.Task)
+	}
+}
+
+func TestAllServersFollowsNextCursor(t *testing.T) {
+	pages := map[string]string{
+		"":   `{"servers":[{"id":"a","access":"owner","portForwards":null}],"nextCursor":"c1"}`,
+		"c1": `{"servers":[{"id":"b","access":"manager","portForwards":[{"publicPort":20022,"containerPort":22,"protocol":"tcp","label":"SSH"}]}],"nextCursor":"c2"}`,
+		"c2": `{"servers":[],"nextCursor":null}`,
+	}
+	var seen []string
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		seen = append(seen, q.Get("cursor"))
+		if q.Get("limit") != "100" || q.Get("include") != "shared" {
+			t.Errorf("query = %v", q)
+		}
+		_, _ = io.WriteString(w, pages[q.Get("cursor")])
+	})
+	list, err := c.AllServers(context.Background(), ListServersOptions{IncludeShared: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Servers) != 2 || list.Servers[1].ID != "b" || !list.Servers[1].Shared() || len(list.Servers[1].PortForwards) != 1 || list.Servers[0].PortForwards != nil {
+		t.Errorf("got %+v", list.Servers)
+	}
+	if strings.Join(seen, ",") != ",c1,c2" {
+		t.Errorf("cursors sent = %v", seen)
+	}
+	if got := string(list.Raw); got != `{"nextCursor":null,"servers":[{"id":"a","access":"owner","portForwards":null},{"id":"b","access":"manager","portForwards":[{"publicPort":20022,"containerPort":22,"protocol":"tcp","label":"SSH"}]}]}` {
+		t.Errorf("merged raw = %s", got)
+	}
+}
+
+func TestAllOrdersStopsOnARepeatedCursor(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"orders":[],"nextCursor":"same"}`)
+	})
+	if _, err := c.AllOrders(context.Background(), ListOrdersOptions{Limit: 50}); err == nil {
+		t.Error("a cursor that repeats must not loop for ever")
+	}
+}
+
 func TestPlanSpecs(t *testing.T) {
 	var p Plan
 	if err := json.Unmarshal([]byte(`{"id":"vds-core-2","category":"vds","name":"Core-2","price":7.99,"specs":{"cores":2,"ramGb":4,"storageGb":60,"ipv4":"dedicated","traffic":"Unmetered"}}`), &p); err != nil {

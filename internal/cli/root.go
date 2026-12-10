@@ -85,7 +85,14 @@ const (
 	ExitFailure   = 1
 	ExitUsage     = 2
 	ExitCancelled = 3
+	// ExitTryLater: nothing was changed and the same command can simply be
+	// run again later (the server is busy or still being set up, or a rate
+	// limit is reached).
+	ExitTryLater = 4
 )
+
+// tryLaterCodes are the API errors that pass with time.
+var tryLaterCodes = []string{"still_provisioning", "task_running", "rate_limited", "idempotency_in_progress"}
 
 type app struct {
 	env    *Env
@@ -102,8 +109,9 @@ func NewRootCmd(env *Env) *cobra.Command {
 		Short: "Manage VeloRDP servers from your terminal",
 		Long: `velordp manages your VeloRDP Linux servers (LXC containers, KVM VPS and VDS
 in Amsterdam) from the terminal: list, start, stop, reboot, reinstall, extend,
-upgrade and label servers, order new ones paid from your balance, read the
-catalogue and your balance, and SSH in with the right address and port.
+upgrade and label servers, read or reset their root password, order new ones
+paid from your balance, manage your SSH keys and webhooks, read the catalogue
+and your balance, and SSH in with the right address and port.
 
 Start with:  velordp login
 Docs:        ` + DocsURL,
@@ -125,12 +133,15 @@ Docs:        ` + DocsURL,
 	root.AddCommand(
 		a.loginCmd(),
 		a.logoutCmd(),
+		a.tokenCmd(),
 		a.accountCmd(),
 		a.serversCmd(),
 		a.ordersCmd(),
 		a.catalogCmd(),
 		a.balanceCmd(),
 		a.sshCmd(),
+		a.sshKeysCmd(),
+		a.webhooksCmd(),
 		a.versionCmd(),
 	)
 	return root
@@ -172,9 +183,15 @@ func (a *app) report(cmd *cobra.Command, err error) int {
 			writeJSON(a.env.Err, map[string]any{"error": map[string]any{"code": apiErr.Code, "message": apiErr.Message, "status": apiErr.Status}})
 		} else {
 			fmt.Fprintf(a.env.Err, "Error: %s\n", apiErr.Message)
-			if hint := hintFor(apiErr); hint != "" {
+			var h *hintedError
+			if errors.As(err, &h) {
+				fmt.Fprintln(a.env.Err, h.hint)
+			} else if hint := hintFor(apiErr); hint != "" {
 				fmt.Fprintln(a.env.Err, hint)
 			}
+		}
+		if contains(tryLaterCodes, apiErr.Code) {
+			return ExitTryLater
 		}
 		return ExitFailure
 	}
@@ -225,12 +242,37 @@ func hintFor(e *api.Error) string {
 		return "Top up at " + BillingURL + ", then run the same command again."
 	case "rate_limited":
 		if e.RetryAfter > 0 {
-			return fmt.Sprintf("Try again in %s.", e.RetryAfter)
+			return fmt.Sprintf("Nothing was changed. Try again in %s.", durationText(e.RetryAfter))
 		}
-	case "internal_error", "provider_error", "unavailable":
+		return "Nothing was changed. Try again in a minute."
+	case "subscription_shared":
+		return "Billing: " + BillingURL + "\nSupport: " + SupportURL
+	case "balance_locked":
+		return "Support can tell you more: " + SupportURL
+	case "price_changed":
+		return "Run the same command again to see the new price."
+	case "internal_error", "provider_error", "unavailable", "credentials_unavailable":
 		return "If it keeps happening, support can look into it: " + SupportURL
 	}
 	return ""
+}
+
+// hintedError is an API error with a next step only the command knows,
+// such as a command to run with the server's name in it.
+type hintedError struct {
+	err  error
+	hint string
+}
+
+func (h *hintedError) Error() string { return h.err.Error() }
+func (h *hintedError) Unwrap() error { return h.err }
+
+// withHint attaches hint to err when err is an API error with one of codes.
+func withHint(err error, hint string, codes ...string) error {
+	if err == nil || !contains(codes, api.ErrorCode(err)) {
+		return err
+	}
+	return &hintedError{err: err, hint: hint}
 }
 
 // client builds the API client from flags, environment and saved config.

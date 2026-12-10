@@ -10,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var serverStatuses = []string{"pending", "provisioning", "active", "suspended", "terminated"}
+var serverStatuses = []string{"pending", "provisioning", "active", "suspended", "deleted", "terminated"}
 
 func (a *app) serversCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -19,7 +19,8 @@ func (a *app) serversCmd() *cobra.Command {
 		Short:   "List and manage your servers",
 		Long: `List and manage your servers. Wherever a command takes <server>, you can give
 its name, its IPv4, its client label, its full id or the first characters of
-its id (4 or more). A server shared with you needs its full id.`,
+its id (4 or more). Servers shared with you are found the same way; when one
+of yours has the same name, yours is picked.`,
 	}
 	cmd.AddCommand(
 		a.serversListCmd(),
@@ -28,6 +29,9 @@ its id (4 or more). A server shared with you needs its full id.`,
 		a.powerCmd("stop", "Stop a server (clean shutdown first, power off after a minute)", "Stopping"),
 		a.powerCmd("reboot", "Reboot a server", "Rebooting"),
 		a.reinstallCmd(),
+		a.tasksCmd(),
+		a.credentialsCmd(),
+		a.passwordResetCmd(),
 		a.deleteCmd(),
 		a.extendCmd(),
 		a.upgradeCmd(),
@@ -38,16 +42,21 @@ its id (4 or more). A server shared with you needs its full id.`,
 
 func (a *app) serversListCmd() *cobra.Command {
 	var status, label, query string
-	var all, noLabel bool
+	var all, noLabel, shared bool
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List your servers (scope servers:read)",
 		Long: `List the servers on your account, oldest first. Terminated servers are
-hidden unless you add --all or --status terminated. Servers shared with you
-by someone else are not listed; open them with 'velordp servers get <id>'.`,
+hidden unless you add --all or --status terminated. A server deleted in the
+control panel shows as deleted until it is removed for good; you can still
+restore it there.
+
+Add --shared to also list the servers other accounts share with you (their
+price and client label are not shown to you).`,
 		Example: `  velordp servers list
   velordp servers list --status active --label "ACME Ltd"
+  velordp servers list --shared
   velordp servers list --search 203.0.113 --json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -58,14 +67,15 @@ by someone else are not listed; open them with 'velordp servers get <id>'.`,
 			if err != nil {
 				return err
 			}
-			opts := api.ListServersOptions{Status: status, Query: query}
+			opts := api.ListServersOptions{Status: status, Query: query, IncludeShared: shared}
 			if cmd.Flags().Changed("label") {
 				opts.ClientLabel = &label
 			} else if noLabel {
 				empty := ""
 				opts.ClientLabel = &empty
 			}
-			list, err := c.ListServers(cmd.Context(), opts)
+			// Every page, followed to the last one.
+			list, err := c.AllServers(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
@@ -85,26 +95,34 @@ by someone else are not listed; open them with 'velordp servers get <id>'.`,
 				}
 				kept := []json.RawMessage{}
 				for i, s := range list.Servers {
-					if s.Status != "terminated" && i < len(env.Servers) {
+					if s.Status != api.StatusTerminated && i < len(env.Servers) {
 						kept = append(kept, env.Servers[i])
 					}
 				}
-				writeJSON(a.env.Out, map[string]any{"servers": kept})
+				writeJSON(a.env.Out, map[string]any{"servers": kept, "nextCursor": nil})
 				return nil
 			}
 
 			t := newTable(a.env.Out)
-			fmt.Fprintln(t, "NAME\tID\tPLAN\tSTATUS\tIPV4\tSSH PORT\tOS\tPAID UNTIL\tLABEL")
+			header := "NAME\tID\tPLAN\tSTATUS\tIPV4\tSSH PORT\tOS\tPAID UNTIL\tLABEL"
+			if shared {
+				header += "\tACCESS"
+			}
+			fmt.Fprintln(t, header)
 			shown, hidden := 0, 0
 			for _, s := range list.Servers {
-				if hideTerminated && s.Status == "terminated" {
+				if hideTerminated && s.Status == api.StatusTerminated {
 					hidden++
 					continue
 				}
 				shown++
-				fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s",
 					s.DisplayName(), shortID(s.ID), orDash(s.PlanID()), s.Status, orDash(str(s.IP)),
 					s.SSHPort(), orDash(str(s.OS)), orDash(day(s.ExpiresAt)), orDash(str(s.ClientLabel)))
+				if shared {
+					row += "\t" + accessText(s)
+				}
+				fmt.Fprintln(t, row)
 			}
 			if shown == 0 {
 				if hidden > 0 {
@@ -129,8 +147,17 @@ by someone else are not listed; open them with 'velordp servers get <id>'.`,
 	f.BoolVar(&noLabel, "no-label", false, "only servers without a client label")
 	f.StringVar(&query, "search", "", "only servers whose label, name, hostname or IP contains this")
 	f.BoolVar(&all, "all", false, "include terminated servers")
+	f.BoolVar(&shared, "shared", false, "also list the servers other accounts share with you")
 	_ = cmd.RegisterFlagCompletionFunc("status", cobra.FixedCompletions(serverStatuses, cobra.ShellCompDirectiveNoFileComp))
 	return cmd
+}
+
+// accessText: "owner", or "shared with you" for a server someone else owns.
+func accessText(s api.Server) string {
+	if s.Shared() {
+		return "shared with you"
+	}
+	return orDash(s.Access)
 }
 
 func (a *app) serversGetCmd() *cobra.Command {
@@ -195,7 +222,13 @@ func printServer(a *app, s api.Server, live *api.LiveStatus) {
 		fmt.Fprintf(t, "OS\t%s\n", *s.OS)
 	}
 	fmt.Fprintf(t, "IPv4\t%s\n", orDash(str(s.IP)))
-	if s.Type != "ipfwd" {
+	switch {
+	case s.Type == "ipfwd":
+	case s.WindowsRDP():
+		if s.IP != nil && *s.IP != "" {
+			fmt.Fprintf(t, "Connect\tRemote Desktop (RDP) to %s as Administrator\n", *s.IP)
+		}
+	default:
 		if cmdText := sshCommandText(s, api.GuestUsername); cmdText != "" {
 			note := ""
 			if s.SharedIPv4() {
@@ -203,6 +236,13 @@ func printServer(a *app, s api.Server, live *api.LiveStatus) {
 			}
 			fmt.Fprintf(t, "SSH\t%s%s\n", cmdText, note)
 		}
+	}
+	for i, pf := range s.PortForwards {
+		key := ""
+		if i == 0 {
+			key = "Forwarded ports"
+		}
+		fmt.Fprintf(t, "%s\t%s\n", key, portForwardText(pf))
 	}
 	if s.Price != nil {
 		price := eurAmount(*s.Price) + " a month"
@@ -220,7 +260,7 @@ func printServer(a *app, s api.Server, live *api.LiveStatus) {
 	if s.ClientLabel != nil {
 		fmt.Fprintf(t, "Label\t%s\n", *s.ClientLabel)
 	}
-	fmt.Fprintf(t, "Access\t%s\n", s.Access)
+	fmt.Fprintf(t, "Access\t%s\n", accessText(s))
 	if live != nil {
 		if live.CPUPercent != nil {
 			fmt.Fprintf(t, "CPU\t%.1f %%\n", *live.CPUPercent)
@@ -233,6 +273,15 @@ func printServer(a *app, s api.Server, live *api.LiveStatus) {
 		}
 	}
 	_ = t.Flush()
+}
+
+// portForwardText: "20022 -> 22/tcp  SSH" (public port, container port).
+func portForwardText(pf api.PortForward) string {
+	s := fmt.Sprintf("%d -> %d/%s", pf.PublicPort, pf.ContainerPort, pf.Protocol)
+	if pf.Label != nil && *pf.Label != "" {
+		s += "  " + *pf.Label
+	}
+	return s
 }
 
 func (a *app) powerCmd(action, short, verb string) *cobra.Command {
@@ -268,89 +317,6 @@ func (a *app) powerCmd(action, short, verb string) *cobra.Command {
 	}
 }
 
-func (a *app) reinstallCmd() *cobra.Command {
-	var osID string
-	var yes bool
-	cmd := &cobra.Command{
-		Use:   "reinstall <server> --os <image>",
-		Short: "Erase a server and install a fresh OS image (scope servers:provision)",
-		Long: `Rebuild a server from a fresh image. Everything on its disk is erased; it keeps
-its IP address. The rebuild takes several minutes and the new root password
-is printed once at the end (it is also shown in the control panel).
-
-See the images for a server's product line with: velordp catalog images`,
-		Example: `  velordp servers reinstall web-01 --os ubuntu-24.04
-  velordp servers reinstall web-01 --os debian-13 --yes --json`,
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: a.completeServers,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := a.client()
-			if err != nil {
-				return err
-			}
-			s, err := a.resolveServer(cmd.Context(), c, args[0])
-			if err != nil {
-				return err
-			}
-			if osID == "" {
-				msg := "add --os with the image to install"
-				if cat, cerr := c.Catalog(cmd.Context()); cerr == nil {
-					var ids []string
-					for _, img := range cat.Images {
-						if img.AvailableFor(s.Product) {
-							ids = append(ids, img.ID)
-						}
-					}
-					if len(ids) > 0 {
-						msg += ". Images for " + s.Product + ": " + strings.Join(ids, ", ")
-					}
-				}
-				return usagef("%s", msg)
-			}
-
-			a.printf("Reinstall %s (%s) with %s.\n", s.DisplayName(), orDash(str(s.IP)), osID)
-			a.printf("Everything on its disk is erased. It keeps its IP address. This takes several minutes.\n")
-			if err := a.confirm(yes, "Erase "+s.DisplayName()+" and reinstall it?"); err != nil {
-				return err
-			}
-			a.printf("Rebuilding %s. If this is interrupted, the rebuild still finishes and the new password is in the control panel.\n", s.DisplayName())
-			res, err := c.Reinstall(cmd.Context(), s.ID, osID)
-			if err != nil {
-				if api.ErrorCode(err) == "" && cmd.Context().Err() == nil {
-					return fmt.Errorf("%w\nThe rebuild may still be running. 'velordp servers get %s' shows the new OS once it is done; do not start it again before that", err, s.DisplayName())
-				}
-				return err
-			}
-			if a.json {
-				writeRaw(a.env.Out, res.Raw)
-				return nil
-			}
-			switch res.Status {
-			case "pending":
-				a.printf("The rebuild was handed to our team to finish. You get an email when it is ready.\n")
-			case "suspended":
-				a.printf("Rebuilt, but the server is suspended because its paid period ended. Extend it to start it again: velordp servers extend %s\n", s.DisplayName())
-			default:
-				a.printf("Done: %s now runs %s.\n", s.DisplayName(), osID)
-			}
-			if res.Credentials != nil {
-				a.printf("\nNew login (store it now, it is shown only this once):\n")
-				a.printf("  user:     %s\n  password: %s\n", res.Credentials.Username, res.Credentials.Password)
-				if cmdText := sshCommandText(s, res.Credentials.Username); cmdText != "" {
-					a.printf("  connect:  %s\n", cmdText)
-				}
-			} else if res.CredentialsHidden {
-				a.printf("A new root password was set. You may not see it: the owner can, in the control panel.\n")
-			}
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&osID, "os", "", "image id, such as ubuntu-24.04 (see velordp catalog images)")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
-	_ = cmd.RegisterFlagCompletionFunc("os", a.completeCatalog(imageIDs))
-	return cmd
-}
-
 func (a *app) deleteCmd() *cobra.Command {
 	var yes bool
 	cmd := &cobra.Command{
@@ -361,7 +327,14 @@ func (a *app) deleteCmd() *cobra.Command {
 this cannot be undone: unlike Delete in the control panel, there is no
 restore window. Copy off anything you need first. Only the owner can do this.
 
-A card subscription that pays only for this server is cancelled with it.`,
+A card subscription that pays only for this server is cancelled with it. If
+the server shares a card subscription with other servers, nothing is changed:
+cancel that subscription in Billing first, or ask support to change it.
+
+A server that is still being set up, or busy with a reinstall or another
+change, is left as it is and the command exits with code 4: run it again in
+a few minutes. A server already deleted in the control panel needs nothing
+more; the command says so and exits with code 0.`,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: a.completeServers,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -373,12 +346,15 @@ A card subscription that pays only for this server is cancelled with it.`,
 			if err != nil {
 				return err
 			}
-			if s.Status == "terminated" {
+			switch s.Status {
+			case api.StatusTerminated:
 				a.printf("%s is already terminated. Nothing to do.\n", s.DisplayName())
 				if a.json {
-					writeJSON(a.env.Out, map[string]any{"ok": true, "status": "terminated"})
+					writeJSON(a.env.Out, map[string]any{"ok": true, "status": api.StatusTerminated})
 				}
 				return nil
+			case api.StatusDeleted:
+				return a.alreadyDeleted(s, "")
 			}
 			a.printf("Terminate %s (%s, %s, %s).\n", s.DisplayName(), orDash(s.PlanID()), orDash(str(s.IP)), s.ID)
 			a.printf("The server and its disk are destroyed straight away. This cannot be undone.\n")
@@ -386,8 +362,13 @@ A card subscription that pays only for this server is cancelled with it.`,
 				return err
 			}
 			res, err := c.DeleteServer(cmd.Context(), s.ID)
+			if api.ErrorCode(err) == "already_deleted" {
+				var apiErr *api.Error
+				errors.As(err, &apiErr)
+				return a.alreadyDeleted(s, apiErr.Message)
+			}
 			if err != nil {
-				return err
+				return withHint(err, "Check its state with: velordp servers get "+s.DisplayName(), "still_provisioning", "task_running")
 			}
 			if a.json {
 				writeRaw(a.env.Out, res.Raw)
@@ -405,6 +386,20 @@ A card subscription that pays only for this server is cancelled with it.`,
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	return cmd
+}
+
+// alreadyDeleted answers a delete of a server that was deleted in the
+// control panel: nothing more is needed, so it is not an error.
+func (a *app) alreadyDeleted(s api.Server, message string) error {
+	if message == "" {
+		message = "This server was already deleted in the control panel. Nothing more is needed: it is removed for good automatically within 48 hours of that deletion. To keep it instead, restore it in the control panel before then."
+	}
+	if a.json {
+		writeJSON(a.env.Out, map[string]any{"ok": true, "status": api.StatusDeleted, "message": message})
+		return nil
+	}
+	a.printf("%s: %s\n", s.DisplayName(), message)
+	return nil
 }
 
 func (a *app) extendCmd() *cobra.Command {
@@ -616,17 +611,30 @@ VDS) needs a restart for more CPU and memory; you are told when.`,
 	return cmd
 }
 
+// rangeText: "2 to 16 GB, in steps of 2".
+func rangeText(r api.SizeRange, unit string) string {
+	s := fmt.Sprintf("%d to %d%s", r.Min, r.Max, unit)
+	if r.Step > 1 {
+		s += fmt.Sprintf(", in steps of %d", r.Step)
+	}
+	return s
+}
+
 func printUpgradeOptions(a *app, s api.Server, o api.UpgradeOptions) error {
 	if o.Mode == "custom" {
 		a.printf("%s is a custom build. Pick a bigger size with --vcpu, --ram and --storage.\n", s.DisplayName())
-		if len(o.Current) > 0 && string(o.Current) != "null" {
-			a.printf("Current size: ")
-			writeRaw(a.human(), o.Current)
+		if cur := o.Current; cur != nil {
+			a.printf("Current size: %d vCPU, %d GB RAM, %d GB disk.\n", cur.VCPU, cur.RAMGB, cur.StorageGB)
 		}
-		if len(o.Limits) > 0 && string(o.Limits) != "null" {
-			a.printf("Limits (min, max, step):\n")
-			writeRaw(a.human(), o.Limits)
+		if l := o.Limits; l != nil {
+			a.printf("It can grow to:\n")
+			t := newTable(a.human())
+			fmt.Fprintf(t, "  --vcpu\t%s\n", rangeText(l.VCPU, ""))
+			fmt.Fprintf(t, "  --ram\t%s\n", rangeText(l.RAMGB, " GB"))
+			fmt.Fprintf(t, "  --storage\t%s\n", rangeText(l.StorageGB, " GB"))
+			_ = t.Flush()
 		}
+		a.printf("\nSee the price first with: velordp servers upgrade %s --vcpu N --ram GB --storage GB --dry-run\n", s.DisplayName())
 		return nil
 	}
 	if len(o.Plans) == 0 {

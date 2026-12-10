@@ -1,5 +1,5 @@
 # Publishes a GitHub release when a version tag is pushed:
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v0.2.0 && git push origin v0.2.0
 # The release is created as a draft (see .goreleaser.yaml): read it, then
 # press Publish. install.sh and install.ps1 pick up the latest published one.
 name: Release

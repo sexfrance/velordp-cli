@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -55,6 +57,33 @@ func eur(cents int64) string {
 		cents = -cents
 	}
 	return fmt.Sprintf("%s%d.%02d EUR", sign, cents/100, cents%100)
+}
+
+// eurPlain formats euro cents as "8.10", the way --expected-amount takes it.
+func eurPlain(cents int64) string {
+	return strings.TrimSuffix(eur(cents), " EUR")
+}
+
+var eurPattern = regexp.MustCompile(`^(\d{1,9})(?:[.,](\d{1,2}))?$`)
+
+// parseEUR reads an amount in euros, such as "1.61", "12" or "1,61 EUR",
+// as cents.
+func parseEUR(s string) (int64, error) {
+	t := strings.TrimSpace(s)
+	t = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(t, "EUR"), "eur"))
+	m := eurPattern.FindStringSubmatch(t)
+	if m == nil {
+		return 0, fmt.Errorf("%q is not an amount in euros; write it like 1.61", s)
+	}
+	whole, _ := strconv.ParseInt(m[1], 10, 64)
+	frac := int64(0)
+	if m[2] != "" {
+		frac, _ = strconv.ParseInt(m[2], 10, 64)
+		if len(m[2]) == 1 {
+			frac *= 10
+		}
+	}
+	return whole*100 + frac, nil
 }
 
 // eurAmount formats a euro amount (a float from the API) as "4.29 EUR".
@@ -154,6 +183,28 @@ func bytesText(n int64) string {
 		return fmt.Sprintf("%.1f GB", float64(n)/gb)
 	}
 	return fmt.Sprintf("%.0f MB", float64(n)/mb)
+}
+
+// durationText: "45 seconds", "12 minutes", "1 hour 5 minutes".
+func durationText(d time.Duration) string {
+	plural := func(n int, unit string) string {
+		if n == 1 {
+			return fmt.Sprintf("1 %s", unit)
+		}
+		return fmt.Sprintf("%d %ss", n, unit)
+	}
+	secs := int((d + time.Second - 1) / time.Second) // rounded up: never too early
+	switch {
+	case secs < 60:
+		return plural(secs, "second")
+	case secs < 3600:
+		return plural((secs+59)/60, "minute")
+	}
+	mins := (secs + 59) / 60
+	if mins%60 == 0 {
+		return plural(mins/60, "hour")
+	}
+	return plural(mins/60, "hour") + " " + plural(mins%60, "minute")
 }
 
 func uptimeText(sec int64) string {

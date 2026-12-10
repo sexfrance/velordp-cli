@@ -30,8 +30,10 @@ your config directory, readable by you only:
 
 Create a token at ` + TokenURL + `. Pick the scopes you need:
 servers:read to list servers, servers:power for start/stop/reboot,
-servers:provision for reinstall/delete, billing:read for the balance and
-orders (approved resellers) to order, extend and upgrade.
+servers:provision for reinstall/delete, servers:credentials to read or reset
+root passwords, billing:read for the balance, orders (approved resellers) to
+order, extend and upgrade, ssh-keys and webhooks to manage those. Any token
+can log in; 'velordp token' shows what yours can do.
 
 $` + EnvToken + ` or --token, when set, are used instead of the saved token.`,
 		Example: `  velordp login
@@ -51,15 +53,10 @@ $` + EnvToken + ` or --token, when set, are used instead of the saved token.`,
 			if apiURL == "" {
 				apiURL = a.env.Getenv(EnvAPIURL)
 			}
+			// GET /token answers any valid token, whatever its scopes.
 			c := a.newClient(apiURL, token)
-			acct, err := c.Account(cmd.Context())
-			scopeNote := ""
-			switch {
-			case err == nil:
-			case api.ErrorCode(err) == "insufficient_scope":
-				// The token is real; it only lacks account:read.
-				scopeNote = "The token has no account:read scope, so your account name cannot be shown. That is fine."
-			default:
+			info, err := c.CheckToken(cmd.Context())
+			if err != nil {
 				var apiErr *api.Error
 				if errors.As(err, &apiErr) {
 					return fmt.Errorf("the API did not accept this token: %s Nothing was saved", strings.TrimSuffix(apiErr.Message, ".")+".")
@@ -84,18 +81,18 @@ $` + EnvToken + ` or --token, when set, are used instead of the saved token.`,
 			}
 
 			if a.json {
-				out := map[string]any{"ok": true, "configPath": path}
-				if acct != nil {
-					out["account"] = map[string]any{"id": acct.ID, "email": acct.Email}
-				}
-				writeJSON(a.env.Out, out)
+				writeJSON(a.env.Out, map[string]any{
+					"ok":         true,
+					"configPath": path,
+					"account":    map[string]any{"id": info.Account.ID, "email": info.Account.Email},
+					"token":      map[string]any{"name": info.Token.Name, "scopes": info.Token.Scopes, "expiresAt": info.Token.ExpiresAt},
+				})
 				return nil
 			}
-			if acct != nil {
-				a.printf("Logged in as %s.\n", acct.Email)
-			} else {
-				a.printf("Logged in.\n")
-				a.printf("%s\n", scopeNote)
+			a.printf("Logged in as %s with the token %q.\n", info.Account.Email, info.Token.Name)
+			a.printf("It may use: %s\n", scopesText(info.Token.Scopes))
+			if info.Token.ExpiresAt != nil {
+				a.printf("It expires on %s.\n", when(*info.Token.ExpiresAt))
 			}
 			a.printf("Token saved to %s (readable by you only).\n", path)
 			a.printf("Try: velordp servers list\n")
@@ -168,12 +165,63 @@ func (a *app) logoutCmd() *cobra.Command {
 	}
 }
 
+func (a *app) tokenCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "token",
+		Aliases: []string{"whoami"},
+		Short:   "Show the token in use: its name, scopes, expiry and account (any token)",
+		Long: `Show the token velordp uses: its name, what it may do (its scopes), when it
+expires and the account it belongs to (the e-mail address is masked). Every
+token can run this, whatever its scopes.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			info, err := c.CheckToken(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if a.json {
+				writeRaw(a.env.Out, info.Raw)
+				return nil
+			}
+			tk := info.Token
+			t := newTable(a.env.Out)
+			fmt.Fprintf(t, "Token\t%s (%s...)\n", tk.Name, tk.Prefix)
+			fmt.Fprintf(t, "Scopes\t%s\n", scopesText(tk.Scopes))
+			expires := "never"
+			if tk.ExpiresAt != nil {
+				expires = when(*tk.ExpiresAt)
+			}
+			fmt.Fprintf(t, "Expires\t%s\n", expires)
+			if tk.CreatedAt != nil {
+				fmt.Fprintf(t, "Created\t%s\n", when(*tk.CreatedAt))
+			}
+			fmt.Fprintf(t, "Account\t%s\n", info.Account.Email)
+			fmt.Fprintf(t, "Account id\t%s\n", info.Account.ID)
+			if err := t.Flush(); err != nil {
+				return err
+			}
+			a.printf("\nScopes are fixed when a token is created. Need another one? Create a token at %s\n", TokenURL)
+			return nil
+		},
+	}
+}
+
+func scopesText(scopes []string) string {
+	if len(scopes) == 0 {
+		return "none (it can only run 'velordp token')"
+	}
+	return strings.Join(scopes, ", ")
+}
+
 func (a *app) accountCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "account",
-		Aliases: []string{"whoami"},
-		Short:   "Show the account the token belongs to (scope account:read)",
-		Args:    cobra.NoArgs,
+		Use:   "account",
+		Short: "Show the account the token belongs to, with the full e-mail address (scope account:read)",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.client()
 			if err != nil {

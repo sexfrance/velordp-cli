@@ -88,6 +88,8 @@ func (a *app) catalogJSON(cat *api.Catalog, category string, plans, images, cycl
 		Images        []json.RawMessage `json:"images"`
 		Addons        json.RawMessage   `json:"addons"`
 		BillingCycles json.RawMessage   `json:"billingCycles"`
+		CustomBuilds  []json.RawMessage `json:"customBuilds"`
+		Terms         json.RawMessage   `json:"terms"`
 	}
 	if err := json.Unmarshal(cat.Raw, &env); err != nil {
 		return err
@@ -114,6 +116,21 @@ func (a *app) catalogJSON(cat *api.Catalog, category string, plans, images, cycl
 	if cycles {
 		out["addons"] = env.Addons
 		out["billingCycles"] = env.BillingCycles
+		if env.Terms != nil {
+			out["terms"] = env.Terms
+		}
+		if env.CustomBuilds != nil {
+			kept := []json.RawMessage{}
+			for _, b := range env.CustomBuilds {
+				var cb struct {
+					Category string `json:"category"`
+				}
+				if json.Unmarshal(b, &cb) == nil && (category == "" || cb.Category == category) {
+					kept = append(kept, b)
+				}
+			}
+			out["customBuilds"] = kept
+		}
 	}
 	writeJSON(a.env.Out, out)
 	return nil

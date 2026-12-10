@@ -31,6 +31,6 @@ gh repo edit sexfrance/velordp-cli \
 
 ## Also worth switching on
 
-- Releases: tag `v0.1.0`; the Release workflow builds everything with GoReleaser and creates a draft release. Read it, then press Publish. `install.sh` and `install.ps1` work from the first published release.
+- Releases: tag `v0.2.0`; the Release workflow builds everything with GoReleaser and creates a draft release. Read it, then press Publish. `install.sh` and `install.ps1` work from the first published release.
 - Issues (on by default) for questions and bug reports.
 - A social preview image (Settings, General): 1280 x 640, dark blue, `velordp servers list`.

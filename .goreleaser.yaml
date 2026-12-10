@@ -4,7 +4,7 @@
 #
 #   goreleaser check                       # validate this file
 #   goreleaser release --snapshot --clean  # build everything locally into dist/
-#   git tag v0.1.0 && git push --tags      # CI (.github/workflows/release.yml) publishes
+#   git tag v0.2.0 && git push --tags      # CI (.github/workflows/release.yml) publishes
 version: 2
 
 project_name: velordp
