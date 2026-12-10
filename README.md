@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banner.png" alt="velordp: Manage VeloRDP servers from your terminal" width="100%"></p>
+
 # velordp-cli
 
 **The VeloRDP command line: manage Linux VPS, LXC containers and VDS servers in Amsterdam from your terminal.** List, start, stop, reboot, reinstall, extend, upgrade and label servers, read or reset their root password, order new ones paid from your balance, manage your SSH keys and webhooks, read the catalogue and your balance, and `velordp ssh` straight into any server, shared-IPv4 containers included. One static binary for Linux, macOS and Windows. Free and open source (MIT), by [VeloRDP](https://velordp.cloud).
@@ -12,6 +14,8 @@ velordp login
 velordp servers list
 velordp ssh web-01
 ```
+
+<p align="center"><img src="assets/demo.png" alt="velordp-cli example" width="90%"></p>
 
 It is a thin, careful client for the [VeloRDP public API](https://velordp.cloud/docs/api) (REST, JSON, bearer tokens with scopes). Anything that costs money shows the exact price first and asks before it pays; every paid call carries an `Idempotency-Key`, so a retry after a dropped connection never charges twice. Add `--json` to any command and pipe it into `jq` or your own scripts.
 
